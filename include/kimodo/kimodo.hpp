@@ -31,6 +31,9 @@ class KIMODO_API model {
 public:
     static std::expected<std::unique_ptr<model>, std::string> load(
         std::string_view motion_gguf, std::string_view text_bundle = {});
+    // Encodes a prompt once so it can be reused across seeds/variations.
+    std::expected<std::array<float, embedding_width>, std::string> encode_text(
+        std::string_view utf8_prompt) const;
     std::expected<motion_data, std::string> generate_embedding(
         const std::array<float, embedding_width> &embedding,
         unsigned frames, unsigned steps, std::uint64_t seed,

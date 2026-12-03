@@ -3,8 +3,12 @@
 #include "motion_rep.hpp"
 #include "diffusion.hpp"
 
+#include <chrono>
 #include <cmath>
+#include <cstdio>
+#include <cstdlib>
 #include <cstring>
+#include <memory>
 #include <stdexcept>
 #include <ggml.h>
 #include <ggml-alloc.h>
@@ -13,6 +17,15 @@
 namespace kimodo::detail {
 namespace {
 constexpr int width=1024, heads=8, head_width=128, text_tokens=50, prefix_tokens=52;
+constexpr size_t graph_nodes=16384;
+struct kprof {
+    double build=0, alloc=0, upload=0, compute=0, readback=0, freeing=0, prep=0; long graphs=0, nodes=0;
+    bool on = std::getenv("KIMODO_PROFILE")!=nullptr;
+    ~kprof(){ if(on) std::fprintf(stderr,"[profile] graphs=%ld avg_nodes=%.0f | cpu_prep %.2fs build %.2fs alloc %.2fs upload %.2fs compute %.2fs readback %.2fs free %.2fs\n",graphs,graphs?double(nodes)/graphs:0.,prep,build,alloc,upload,compute,readback,freeing); }
+} g_prof;
+using pclock=std::chrono::steady_clock;
+inline double since(pclock::time_point t){ return std::chrono::duration<double>(pclock::now()-t).count(); }
+thread_local pclock::time_point g_graph_start=pclock::now();
 thread_local std::vector<std::pair<ggml_tensor *, std::vector<float>>> inputs;
 ggml_tensor *input(ggml_context *ctx, std::span<const float> values, int a, int b, int c) {
     auto *r=ggml_new_tensor_3d(ctx,GGML_TYPE_F32,a,b,c); inputs.emplace_back(r, std::vector<float>(values.begin(),values.end())); return r;
@@ -28,14 +41,24 @@ ggml_tensor *linear(ggml_context *ctx, ggml_tensor *x, ggml_tensor *w, ggml_tens
 ggml_tensor *norm(ggml_context *ctx, ggml_tensor *x, ggml_tensor *scale, ggml_tensor *bias) {
     auto *n=ggml_norm(ctx,x,1.e-5f); return ggml_add(ctx,ggml_mul(ctx,n,ggml_repeat(ctx,scale,n)),ggml_repeat(ctx,bias,n));
 }
-std::expected<std::vector<float>,std::string> execute(ggml_context *ctx, ggml_tensor *out, size_t values, ggml_backend_t backend) {
-    auto *graph=ggml_new_graph(ctx); ggml_build_forward_expand(graph,out);
-    auto alloc=ggml_gallocr_new(ggml_backend_get_default_buffer_type(backend));
-    if(!alloc || !ggml_gallocr_reserve(alloc,graph) || !ggml_gallocr_alloc_graph(alloc,graph)) return std::unexpected("GGML graph allocation failed");
-    for(const auto &[t,data]:inputs) ggml_backend_tensor_set(t,data.data(),0,data.size()*sizeof(float));
+// One graph per transformer stage call.  The compute allocator is owned by
+// the weights and reused, so device memory is only (re)allocated when a graph
+// outgrows it.  Profiling syncs are only issued with KIMODO_PROFILE set.
+std::expected<std::vector<float>,std::string> execute(ggml_context *ctx, ggml_tensor *out, size_t values, const ggml_motion_weights &w) {
+    auto *backend=w.backend(); auto t=pclock::now();
+    auto *graph=ggml_new_graph_custom(ctx,graph_nodes,false); ggml_build_forward_expand(graph,out);
+    if(g_prof.on){ g_prof.build+=since(g_graph_start); g_prof.graphs++; g_prof.nodes+=ggml_graph_n_nodes(graph); t=pclock::now(); }
+    auto *alloc=w.compute_allocator();
+    if(!alloc || !ggml_gallocr_alloc_graph(alloc,graph)) { inputs.clear(); return std::unexpected("GGML graph allocation failed"); }
+    if(g_prof.on){ g_prof.alloc+=since(t); t=pclock::now(); }
+    for(const auto &[t2,data]:inputs) ggml_backend_tensor_set(t2,data.data(),0,data.size()*sizeof(float));
     inputs.clear();
-    if(ggml_backend_graph_compute(backend,graph)!=GGML_STATUS_SUCCESS) { ggml_gallocr_free(alloc); return std::unexpected("GGML graph execution failed"); }
-    std::vector<float> r(values); ggml_backend_tensor_get(out,r.data(),0,r.size()*sizeof(float)); ggml_gallocr_free(alloc); return r;
+    if(g_prof.on){ ggml_backend_synchronize(backend); g_prof.upload+=since(t); t=pclock::now(); }
+    if(ggml_backend_graph_compute(backend,graph)!=GGML_STATUS_SUCCESS) return std::unexpected("GGML graph execution failed");
+    if(g_prof.on){ ggml_backend_synchronize(backend); g_prof.compute+=since(t); t=pclock::now(); }
+    std::vector<float> r(values); ggml_backend_tensor_get(out,r.data(),0,r.size()*sizeof(float));
+    if(g_prof.on){ g_prof.readback+=since(t); g_graph_start=pclock::now(); }
+    return r;
 }
 ggml_tensor *weight(const ggml_motion_weights&w,std::string_view n) { auto*t=w.tensor(n); if(!t) throw std::runtime_error("missing GGML tensor: "+std::string(n)); return t; }
 ggml_tensor *layer(ggml_context *ctx,ggml_tensor*x,const ggml_motion_weights&w,std::string_view p,int seq,int batch) {
@@ -49,9 +72,28 @@ ggml_tensor *layer(ggml_context *ctx,ggml_tensor*x,const ggml_motion_weights&w,s
             static_cast<size_t>(b)*qkv->nb[2] +
             static_cast<size_t>(h*head_width)*sizeof(float));
     };
+    static const bool packed = [] { const char *v=std::getenv("KIMODO_FAST_ATTENTION"); return v && std::string_view(v)=="1"; }();
+    ggml_tensor *a=nullptr;
+    if (packed) {
+        // Opt-in: all heads and CFG branches in one batched product
+        // ([head_width, seq, heads, batch]).  ~25x fewer dispatches; not
+        // bit-identical to the per-head reference layout.
+        auto qkv_part = [&](int block) {
+            return ggml_view_4d(ctx, qkv, head_width, heads, seq, batch,
+                head_width*sizeof(float), qkv->nb[1], qkv->nb[2], static_cast<size_t>(block*width)*sizeof(float));
+        };
+        auto *q=ggml_permute(ctx,qkv_part(0),0,2,1,3), *k=ggml_permute(ctx,qkv_part(1),0,2,1,3);
+        auto *scores=ggml_mul_mat(ctx,k,q);                       // [seq_k, seq_q, heads, batch]
+        ggml_mul_mat_set_prec(scores, GGML_PREC_F32);
+        auto *prob=ggml_soft_max_ext(ctx,scores,nullptr,1.f/std::sqrt(float(head_width)),0.f);
+        auto *vt=ggml_cont(ctx,ggml_permute(ctx,qkv_part(2),1,2,0,3)); // [seq_k, head_width, heads, batch]
+        auto *out=ggml_mul_mat(ctx,vt,prob);                      // [head_width, seq_q, heads, batch]
+        ggml_mul_mat_set_prec(out, GGML_PREC_F32);
+        a=ggml_reshape_3d(ctx,ggml_cont(ctx,ggml_permute(ctx,out,0,2,1,3)),width,seq,batch);
+    }
     std::vector<ggml_tensor *> batches;
     batches.reserve(static_cast<size_t>(batch));
-    for (int b=0; b<batch; ++b) {
+    for (int b=0; !packed && b<batch; ++b) {
         std::vector<ggml_tensor *> joined_heads;
         joined_heads.reserve(heads);
         for (int h=0; h<heads; ++h) {
@@ -67,8 +109,10 @@ ggml_tensor *layer(ggml_context *ctx,ggml_tensor*x,const ggml_motion_weights&w,s
         for (int h=1; h<heads; ++h) joined=ggml_concat(ctx,joined,joined_heads[static_cast<size_t>(h)],0);
         batches.push_back(ggml_reshape_3d(ctx,joined,width,seq,1));
     }
-    auto *a=batches.front();
-    for (int b=1; b<batch; ++b) a=ggml_concat(ctx,a,batches[static_cast<size_t>(b)],2);
+    if (!packed) {
+        a=batches.front();
+        for (int b=1; b<batch; ++b) a=ggml_concat(ctx,a,batches[static_cast<size_t>(b)],2);
+    }
     a=linear(ctx,a,weight(w,s+"self_attn.out_proj.weight"),weight(w,s+"self_attn.out_proj.bias")); x=norm(ctx,ggml_add(ctx,x,a),weight(w,s+"norm1.weight"),weight(w,s+"norm1.bias")); auto*ff=linear(ctx,x,weight(w,s+"linear1.weight"),weight(w,s+"linear1.bias")); ff=ggml_gelu_erf(ctx,ff); ff=linear(ctx,ff,weight(w,s+"linear2.weight"),weight(w,s+"linear2.bias")); return norm(ctx,ggml_add(ctx,x,ff),weight(w,s+"norm2.weight"),weight(w,s+"norm2.bias"));
 }
 }
@@ -77,13 +121,21 @@ std::expected<std::vector<float>, std::string> run_separated_cfg_denoiser_condit
     std::span<const float>, std::span<const float>, float, float, float, float, std::size_t);
 std::expected<std::vector<float>, std::string> run_motion_transformer(const ggml_motion_weights&w,std::string_view prefix,std::span<const float> motion,size_t motion_dim,std::span<const float> embedding,std::span<const float> timesteps,std::span<const float> headings,size_t batch,size_t frames) try {
     if(!batch||!frames||motion.size()!=batch*frames*motion_dim||embedding.size()!=batch*4096||timesteps.size()!=batch||headings.size()!=batch) return std::unexpected("invalid Transformer input dimensions");
-    const int seq=prefix_tokens+static_cast<int>(frames); std::vector<float> text(batch*text_tokens*4096),time(batch*width),angle(batch*2),position(size_t(seq)*width);
+    auto prep_t=pclock::now(); const int seq=prefix_tokens+static_cast<int>(frames); std::vector<float> text(batch*text_tokens*4096),time(batch*width),angle(batch*2),position(size_t(seq)*width);
     for(size_t b=0;b<batch;++b) { std::memcpy(text.data()+b*text_tokens*4096,embedding.data()+b*4096,4096*sizeof(float)); for(int d=0;d<width;d+=2){float z=timesteps[b]*std::pow(10000.f,-float(d)/width);time[b*width+d]=std::sin(z);time[b*width+d+1]=std::cos(z);} angle[2*b]=std::cos(headings[b]);angle[2*b+1]=std::sin(headings[b]); }
     for(int s=0;s<seq;++s)for(int d=0;d<width;d+=2){float z=float(s)*std::pow(10000.f,-float(d)/width);position[size_t(s)*width+d]=std::sin(z);position[size_t(s)*width+d+1]=std::cos(z);}
-    const std::string p(prefix); std::vector<float> state;
-    { auto*ctx=ggml_init({128ULL*1024*1024,nullptr,true}); if(!ctx)return std::unexpected("GGML context allocation failed"); auto*m=linear(ctx,input(ctx,motion,int(motion_dim),int(frames),int(batch)),weight(w,p+"input_linear.weight"),weight(w,p+"input_linear.bias")); auto*te=linear(ctx,input(ctx,text,4096,text_tokens,int(batch)),weight(w,p+"embed_text.weight"),weight(w,p+"embed_text.bias")); auto*ti=linear(ctx,input(ctx,time,width,1,int(batch)),weight(w,p+"embed_timestep.time_embed.0.weight"),weight(w,p+"embed_timestep.time_embed.0.bias"));ti=linear(ctx,ggml_silu(ctx,ti),weight(w,p+"embed_timestep.time_embed.2.weight"),weight(w,p+"embed_timestep.time_embed.2.bias"));auto*he=linear(ctx,input(ctx,angle,2,1,int(batch)),weight(w,p+"linear_first_heading_angle.weight"),weight(w,p+"linear_first_heading_angle.bias"));auto*x=ggml_concat(ctx,ggml_concat(ctx,ggml_concat(ctx,te,ti,1),he,1),m,1);auto*pos=input(ctx,position,width,seq,1);x=ggml_add(ctx,x,ggml_repeat(ctx,pos,x));auto r=execute(ctx,x,size_t(width)*seq*batch,w.backend());ggml_free(ctx);if(!r)return std::unexpected(r.error());state=std::move(*r); }
-    for(int i=0;i<16;++i){auto*ctx=ggml_init({128ULL*1024*1024,nullptr,true});if(!ctx)return std::unexpected("GGML context allocation failed");auto*x=layer(ctx,input(ctx,state,width,seq,int(batch)),w,p+"seqTransEncoder.layers."+std::to_string(i)+".",seq,int(batch));auto r=execute(ctx,x,size_t(width)*seq*batch,w.backend());ggml_free(ctx);if(!r)return std::unexpected(r.error());state=std::move(*r);}
-    auto*ctx=ggml_init({32ULL*1024*1024,nullptr,true});if(!ctx)return std::unexpected("GGML context allocation failed");auto*all=input(ctx,state,width,seq,int(batch));auto*part=ggml_view_3d(ctx,all,width,frames,batch,all->nb[1],all->nb[2],size_t(prefix_tokens)*width*sizeof(float));part=ggml_cont(ctx,part);auto*y=linear(ctx,part,weight(w,p+"output_linear.weight"),weight(w,p+"output_linear.bias"));const size_t outdim=size_t(weight(w,p+"output_linear.bias")->ne[0]);auto r=execute(ctx,y,outdim*frames*batch,w.backend());ggml_free(ctx);return r;
+    g_prof.prep+=since(prep_t); g_graph_start=pclock::now();
+    const std::string p(prefix);
+    // Embedding, all 16 encoder layers and the output projection form a
+    // single graph: the hidden state stays on the device between layers.
+    auto*ctx=ggml_init({ggml_tensor_overhead()*65536+ggml_graph_overhead_custom(graph_nodes,false),nullptr,true});
+    if(!ctx)return std::unexpected("GGML context allocation failed");
+    auto release=std::unique_ptr<ggml_context,decltype(&ggml_free)>(ctx,ggml_free);
+    auto*m=linear(ctx,input(ctx,motion,int(motion_dim),int(frames),int(batch)),weight(w,p+"input_linear.weight"),weight(w,p+"input_linear.bias")); auto*te=linear(ctx,input(ctx,text,4096,text_tokens,int(batch)),weight(w,p+"embed_text.weight"),weight(w,p+"embed_text.bias")); auto*ti=linear(ctx,input(ctx,time,width,1,int(batch)),weight(w,p+"embed_timestep.time_embed.0.weight"),weight(w,p+"embed_timestep.time_embed.0.bias"));ti=linear(ctx,ggml_silu(ctx,ti),weight(w,p+"embed_timestep.time_embed.2.weight"),weight(w,p+"embed_timestep.time_embed.2.bias"));auto*he=linear(ctx,input(ctx,angle,2,1,int(batch)),weight(w,p+"linear_first_heading_angle.weight"),weight(w,p+"linear_first_heading_angle.bias"));auto*x=ggml_concat(ctx,ggml_concat(ctx,ggml_concat(ctx,te,ti,1),he,1),m,1);auto*pos=input(ctx,position,width,seq,1);x=ggml_add(ctx,x,ggml_repeat(ctx,pos,x));
+    for(int i=0;i<16;++i) x=layer(ctx,x,w,p+"seqTransEncoder.layers."+std::to_string(i)+".",seq,int(batch));
+    auto*part=ggml_cont(ctx,ggml_view_3d(ctx,x,width,frames,batch,x->nb[1],x->nb[2],size_t(prefix_tokens)*width*sizeof(float)));
+    auto*y=linear(ctx,part,weight(w,p+"output_linear.weight"),weight(w,p+"output_linear.bias"));const size_t outdim=size_t(weight(w,p+"output_linear.bias")->ne[0]);
+    return execute(ctx,y,outdim*frames*batch,w);
 } catch(const std::exception&e){inputs.clear();return std::unexpected(e.what());}
 
 std::expected<std::vector<float>, std::string> run_two_stage_denoiser(

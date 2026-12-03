@@ -12,6 +12,7 @@ struct gguf_context;
 struct ggml_backend;
 struct ggml_backend_buffer;
 struct ggml_tensor;
+struct ggml_gallocr;
 
 namespace kimodo::detail {
 
@@ -28,6 +29,9 @@ public:
     ggml_tensor *tensor(std::string_view name) const;
     std::expected<std::vector<float>, std::string> f32_values(std::string_view name) const;
     ggml_backend *backend() const noexcept { return backend_; }
+    // Compute-buffer allocator reused across every denoiser graph.  Creating
+    // one per graph re-allocated device memory ~1800 times per clip.
+    ggml_gallocr *compute_allocator() const;
     std::string_view skeleton_key() const noexcept { return skeleton_; }
     std::size_t motion_dim() const noexcept { return motion_dim_; }
     std::size_t body_dim() const noexcept { return body_dim_; }
@@ -38,6 +42,7 @@ private:
     gguf_context *gguf_ = nullptr;
     ggml_backend *backend_ = nullptr;
     ggml_backend_buffer *buffer_ = nullptr;
+    mutable ggml_gallocr *allocator_ = nullptr;
     std::string skeleton_;
     std::size_t motion_dim_ = 0;
     std::size_t body_dim_ = 0;

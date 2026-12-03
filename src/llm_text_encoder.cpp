@@ -29,8 +29,11 @@ namespace kimodo::detail {
 namespace {
 constexpr int64_t hidden = 4096, heads = 32, kv_heads = 8, head_dim = 128;
 
+// KIMODO_TEXT_BACKEND (cpu|vulkan) overrides KIMODO_BACKEND for the text
+// encoder only, so the 8B LLM can stay on CPU while the denoiser uses the GPU.
 bool use_vulkan() {
-    const char *choice = std::getenv("KIMODO_BACKEND");
+    const char *choice = std::getenv("KIMODO_TEXT_BACKEND");
+    if (!choice) choice = std::getenv("KIMODO_BACKEND");
     return !choice || std::string_view(choice) != "cpu";
 }
 

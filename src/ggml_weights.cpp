@@ -107,7 +107,12 @@ std::expected<std::unique_ptr<ggml_motion_weights>, std::string> ggml_motion_wei
     }
     return result;
 }
+ggml_gallocr *ggml_motion_weights::compute_allocator() const {
+    if (!allocator_ && backend_) allocator_ = ggml_gallocr_new(ggml_backend_get_default_buffer_type(backend_));
+    return allocator_;
+}
 ggml_motion_weights::~ggml_motion_weights() {
+    if (allocator_) ggml_gallocr_free(allocator_);
     if (buffer_) ggml_backend_buffer_free(buffer_);
     if (gguf_) gguf_free(gguf_);
     if (context_) ggml_free(context_);

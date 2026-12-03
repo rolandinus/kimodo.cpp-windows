@@ -2,6 +2,7 @@
 // public C++ model API, so the demo exercises the same text route as embedders.
 #include <kimodo/kimodo.hpp>
 
+#include <chrono>
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
@@ -54,16 +55,36 @@ int main(int argc, char **argv) try {
     if (!prompt_file && prompt.empty()) throw std::runtime_error("cannot read prompt");
     const auto frames = static_cast<unsigned>(std::stoul(argv[4]));
     const auto steps = static_cast<unsigned>(std::stoul(argv[5]));
-    const auto seed = static_cast<std::uint64_t>(std::stoull(argv[6]));
+    // SEED may be "S" (one clip into OUTPUT_DIR) or "S:N" (N variations with
+    // seeds S..S+N-1 into OUTPUT_DIR/seed_<s>).  The prompt is encoded once:
+    // the text embedding is deterministic, all variation comes from the
+    // diffusion noise seed.
+    const std::string seed_arg = argv[6];
+    const auto colon = seed_arg.find(':');
+    const auto seed = static_cast<std::uint64_t>(std::stoull(seed_arg.substr(0, colon)));
+    const unsigned count = colon == std::string::npos ? 1U : static_cast<unsigned>(std::stoul(seed_arg.substr(colon + 1)));
+    if (count == 0 || count > 1000) throw std::runtime_error("variation count must be in 1..1000");
+    using clock = std::chrono::steady_clock;
+    const auto seconds = [](clock::time_point since) { return std::chrono::duration<double>(clock::now() - since).count(); };
+    auto started = clock::now();
     auto model = kimodo::model::load(argv[1], argv[2]);
     if (!model) throw std::runtime_error(model.error());
-    auto motion = (*model)->generate_text(prompt, frames, steps, seed, 2.F, 2.F);
-    if (!motion) throw std::runtime_error(motion.error());
-    const std::filesystem::path output(argv[7]);
-    std::filesystem::create_directories(output);
-    write_f32(output / "root_positions.f32", motion->root_positions);
-    write_f32(output / "local_rotations_xyzw.f32", motion->local_rotations_xyzw);
-    std::cout << "generated " << motion->frames << " frames with " << motion->joints << " joints\n";
+    auto embedding = (*model)->encode_text(prompt);
+    if (!embedding) throw std::runtime_error(embedding.error());
+    std::cerr << "[timing] load+text encode: " << seconds(started) << " s\n";
+    for (unsigned index = 0; index < count; ++index) {
+        started = clock::now();
+        const std::uint64_t clip_seed = seed + index;
+        auto motion = (*model)->generate_embedding(*embedding, frames, steps, clip_seed, 2.F, 2.F);
+        if (!motion) throw std::runtime_error(motion.error());
+        std::filesystem::path output(argv[7]);
+        if (count > 1) output /= "seed_" + std::to_string(clip_seed);
+        std::filesystem::create_directories(output);
+        write_f32(output / "root_positions.f32", motion->root_positions);
+        write_f32(output / "local_rotations_xyzw.f32", motion->local_rotations_xyzw);
+        std::cerr << "[timing] seed " << clip_seed << " diffusion: " << seconds(started) << " s\n";
+        std::cout << "generated " << motion->frames << " frames with " << motion->joints << " joints -> " << output.string() << '\n';
+    }
     return 0;
 } catch (const std::exception &error) {
     std::cerr << error.what() << '\n';

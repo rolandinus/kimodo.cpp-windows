@@ -45,6 +45,17 @@ std::expected<std::unique_ptr<model>, std::string> model::load(std::string_view 
     return std::unique_ptr<model>(new model(std::move(state)));
 }
 
+std::expected<std::array<float, embedding_width>, std::string> model::encode_text(
+    std::string_view utf8_prompt) const {
+#ifdef KIMODO_HAVE_GGML
+    if (!impl_->text) return std::unexpected("model was loaded without a native text bundle");
+    return impl_->text->encode(utf8_prompt);
+#else
+    (void) utf8_prompt;
+    return std::unexpected("Kimodo was built without GGML support");
+#endif
+}
+
 std::expected<motion_data, std::string> model::generate_text(
     std::string_view utf8_prompt, unsigned frames, unsigned steps, std::uint64_t seed,
     float text_cfg, float constraint_cfg) const {
